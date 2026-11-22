@@ -65,7 +65,9 @@ const make = Effect.gen(function* () {
     parentThreadId: ThreadId,
     requestIds: ReadonlyArray<RuntimeRequestId>,
   ) {
-    const parent = yield* projections.getThreadRecords(parentThreadId, ["runs"]);
+    const parent = yield* projections.getThreadRecords(parentThreadId, ["runs"], {
+      runStatuses: ["queued"],
+    });
     for (const requestId of requestIds) {
       const key = `${parentThreadId}:${requestId}`;
       const messageId = MessageId.make(`message:delegated-task-question:${key}`);
@@ -97,7 +99,10 @@ const make = Effect.gen(function* () {
     function* (event) {
       if (event.type === "run.updated") {
         if (!["completed", "failed", "waiting"].includes(event.payload.status)) return;
-        const parent = yield* projections.getThreadRecords(event.threadId, ["subagents"]);
+        const parent = yield* projections.getThreadRecords(event.threadId, ["subagents"], {
+          subagentRunIds: [event.payload.id],
+          omitSettledSubagents: true,
+        });
         if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
         for (const task of parent.subagents) {
           if (
@@ -149,20 +154,31 @@ const make = Effect.gen(function* () {
         ]);
         const questions = runtimeRequests.filter((request) => request.kind === "user_input");
         if (questions.length === 0) return;
-        const child = yield* projections.getThreadRecords(task.childThreadId, ["runs", "nodes"]);
+        const { thread: childThread, nodes } = yield* projections.getThreadRecords(
+          task.childThreadId,
+          ["nodes"],
+          { nodeIds: questions.map((request) => request.nodeId) },
+        );
+        const questionRunIds = [
+          ...new Set(nodes.flatMap((node) => (node.runId === null ? [] : [node.runId]))),
+        ];
+        if (questionRunIds.length === 0) return;
+        const { runs } = yield* projections.getThreadRecords(task.childThreadId, ["runs"], {
+          runIds: questionRunIds,
+        });
         const taskRunIds = new Set(
-          child.runs
+          runs
             .filter(
               (run) =>
                 run.delegatedTaskId === task.id ||
                 (run.delegatedTaskId === undefined &&
-                  child.thread.forkedFrom?.type === "node" &&
-                  child.thread.forkedFrom.nodeId === task.id),
+                  childThread.forkedFrom?.type === "node" &&
+                  childThread.forkedFrom.nodeId === task.id),
             )
             .map((run) => run.id),
         );
         const taskNodeIds = new Set(
-          child.nodes
+          nodes
             .filter((node) => node.runId !== null && taskRunIds.has(node.runId))
             .map((node) => node.id),
         );
@@ -185,14 +201,25 @@ const make = Effect.gen(function* () {
         yield* cancelQueuedWakes(parentThreadId, [event.payload.id]);
         return;
       }
-      const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "runs"]);
-      const { runs } = yield* projections.getThreadRecords(child.id, ["runs"]);
+      const { runs } = yield* projections.getThreadRecords(
+        child.id,
+        ["runs"],
+        event.runId == null ? { latestRunLimit: 1 } : { runIds: [event.runId] },
+      );
       const run =
-        runs.find((run) => run.id === event.runId) ??
-        runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+        runs.find((candidate) => candidate.id === event.runId) ??
+        (event.runId == null
+          ? runs[0]
+          : (yield* projections.getThreadRecords(child.id, ["runs"], { latestRunLimit: 1 }))
+              .runs[0]);
       const taskId =
         run?.delegatedTaskId ??
         (child.forkedFrom?.type === "node" ? child.forkedFrom.nodeId : undefined);
+      if (taskId === undefined) return;
+      const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "runs"], {
+        subagentIds: [taskId],
+        runStatuses: ["preparing", "starting", "running"],
+      });
       const task = parent.subagents.find(
         (candidate) => candidate.origin === "app_owned" && candidate.id === taskId,
       );
